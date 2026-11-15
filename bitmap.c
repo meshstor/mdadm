@@ -189,22 +189,21 @@ static bitmap_info_t *bitmap_fd_read(int fd, int brief)
 	unsigned long long total_bits = 0, read_bits = 0, dirty_bits = 0;
 	bitmap_info_t *info;
 	void *buf;
-	unsigned int n, skip;
+	ssize_t n, skip;
 
 	if (posix_memalign(&buf, 4096, 8192) != 0) {
 		pr_err("failed to allocate 8192 bytes\n");
 		return NULL;
 	}
 	n = read(fd, buf, 8192);
-
-	info = xcalloc(1, sizeof(*info));
-
-	if (n < sizeof(info->sb)) {
-		pr_err("failed to read superblock of bitmap file: %s\n", strerror(errno));
-		free(info);
+	if (n < (ssize_t)sizeof(bitmap_super_t)) {
+		pr_err("failed to read superblock of bitmap file: %s\n",
+		       n < 0 ? strerror(errno) : "file too short");
 		free(buf);
 		return NULL;
 	}
+
+	info = xcalloc(1, sizeof(*info));
 	memcpy(&info->sb, buf, sizeof(info->sb));
 	skip = sizeof(info->sb);
 
@@ -234,11 +233,16 @@ static bitmap_info_t *bitmap_fd_read(int fd, int brief)
 		if (n == 0) {
 			n = read(fd, buf, 8192);
 			skip = 0;
-			if (n <= 0)
+			if (n <= 0) {
+				if (n < 0)
+					pr_err("failed to read bitmap: %s\n",
+					       strerror(errno));
 				break;
+			}
 		}
-		if (remaining > (n-skip) * 8) /* we want the full buffer */
-			remaining = (n-skip) * 8;
+		/* we want the full buffer */
+		if (remaining > (unsigned long long)(n - skip) * 8)
+			remaining = (n - skip) * 8;
 
 		dirty_bits += count_dirty_bits(buf+skip, remaining);
 
