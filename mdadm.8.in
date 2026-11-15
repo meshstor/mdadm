@@ -1617,11 +1617,50 @@ When used with
 .BR \-\-detail ,
 .BR \-\-detail-platform ,
 .BR \-\-examine ,
+.BR \-\-examine\-bitmap ,
 or
 .B \-\-incremental
 output will be formatted as
 .B key=value
 pairs for easy import into the environment.
+
+With
+.B \-\-examine\-bitmap
+the device must be a member with a 1.x superblock and an internal
+bitmap.  The values are exact numbers:
+.BR MD_BITMAP_UUID ,
+.BR MD_BITMAP_EVENTS ,
+.BR MD_BITMAP_EVENTS_CLEARED ,
+.B MD_BITMAP_CHUNK_BYTES
+(the chunk size in bytes),
+.B MD_BITMAP_SYNC_SECTORS
+(the size the bitmap covers, in 512-byte sectors),
+.BR MD_BITMAP_CHUNK_COUNT ,
+.BR MD_BITMAP_DIRTY_COUNT ,
+and last
+.BR MD_BITMAP_DIRTY_CHUNKS ,
+the dirty chunks as decimal chunk numbers and ranges
+.IR first \- last
+separated by single spaces and quoted, for example
+.BR "'0 3 7\-12 40'" ,
+or
+.B "''"
+when no chunk is dirty.  Unquoted, the list is in the form that the
+.B bitmap_set_bits
+file in the array's sysfs directory accepts; a write to that file
+takes at most one page, so a long list must be written in parts that
+each end between two entries.  Before a list is used for another
+array, even an empty one, compare the chunk size and the sync size
+with that array's.
+Nothing is printed on standard output and the exit status is non-zero
+when the list could be incomplete or wrong: when the device has no 1.x
+superblock or no internal bitmap, when the bitmap is lockless or
+clustered, when it is marked out of date or its events are behind the
+superblock's (the kernel would then treat every chunk as dirty), when
+it is damaged, or when it cannot be read to its last chunk.
+The device is opened exclusively, so one that an array holds is
+refused: the kernel changes the bits of a member of a running array.
+The lines name no device, so give one device per call.
 
 With
 .B \-\-incremental
@@ -1657,6 +1696,10 @@ The argument is an array component. Note that running this on an array
 device (e.g.
 .BR /dev/md0 )
 does not report the bitmap for that array.
+With
+.B \-\-export
+the dirty chunks are listed; see
+.BR \-\-export .
 
 .TP
 .B \-\-examine\-badblocks

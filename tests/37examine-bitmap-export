@@ -1,0 +1,254 @@
+# Test: --examine-bitmap --export lists exactly the dirty chunks of a
+# member's internal bitmap, and refuses when the list could be wrong.
+#
+# A raid1 member that left the array keeps in its own bitmap the chunks
+# written while it was the only member receiving writes.  --export
+# prints them as chunk numbers and ranges, in the form md's
+# bitmap_set_bits sysfs file accepts, beside the exact values of the
+# bitmap superblock.
+#
+#   1. a clean bitmap: exact values and an empty list
+#   2. writes after a member failed: the survivor lists exactly the
+#      written chunks, chunk 0 and a partial last chunk included; the
+#      count matches the "Bitmap :" line of the plain output
+#   3. the same on 4096-byte-sector loop devices, with more chunks than
+#      the first 8192-byte read of the bitmap holds
+#   4. refusals, with nothing on stdout: a member of a running array, no
+#      superblock, no bitmap, a damaged magic, events behind the
+#      superblock's, a state other than 0, a chunk size that is not a
+#      power of two, a sync size of 0, a bitmap that the end of the
+#      device cuts short, a lockless bitmap (where the kernel has
+#      llbitmap)
+#
+# Both chunk counts leave a partial last byte of bits, which the kernel
+# fills with ones past the last chunk.
+#
+# The harness sources this script inside an 'if' condition, where bash
+# ignores errexit, so every command that must succeed carries '|| die'.
+set -u
+
+out=$targetdir/examine-bitmap-export.out
+saved=$targetdir/examine-bitmap-export.saved
+big0=$targetdir/examine-bitmap-export.0
+big1=$targetdir/examine-bitmap-export.1
+loops=
+
+# Runs from the EXIT trap, where the harness's errexit applies again.
+cleanup() {
+	$mdadm -S $md0 > /dev/null 2>&1 || true
+	for l in $loops; do
+		losetup -d $l > /dev/null 2>&1 || true
+	done
+	rm -f $big0 $big1 $out $saved || true
+}
+trap cleanup EXIT
+
+xport() {
+	$mdadm --examine-bitmap --export $1 > $out
+}
+val() {
+	sed -n "s/^$1=//p" $out
+}
+# The list without its quotes; fails when the line or a quote is missing.
+dirty_list() {
+	grep -q "^MD_BITMAP_DIRTY_CHUNKS='[0-9 -]*'\$" $out &&
+		sed -n "s/^MD_BITMAP_DIRTY_CHUNKS='\(.*\)'\$/\1/p" $out
+}
+# list_count LIST: the number of chunks in a list of numbers and ranges
+list_count() {
+	local n=0 t
+	for t in $1; do
+		case $t in
+		*-*) n=$((n + ${t#*-} - ${t%-*} + 1)) ;;
+		*) n=$((n + 1)) ;;
+		esac
+	done
+	echo $n
+}
+# plain_dirty DEV: the dirty count of the "Bitmap :" line of plain -X
+plain_dirty() {
+	$mdadm --examine-bitmap $1 |
+		sed -n 's/^ *Bitmap : [0-9]* bits (chunks), \([0-9]*\) dirty.*/\1/p'
+}
+# expect_list DEV LIST WHEN
+expect_list() {
+	local got n
+	xport $1 || die "$3: --export failed on $1"
+	got=$(dirty_list) || die "$3: no list of dirty chunks for $1: $(cat $out)"
+	[ "$got" = "$2" ] || die "$3: $1 lists '$got', want '$2'"
+	n=$(list_count "$2")
+	[ "$(val MD_BITMAP_DIRTY_COUNT)" = $n ] ||
+		die "$3: MD_BITMAP_DIRTY_COUNT of $1 is $(val MD_BITMAP_DIRTY_COUNT), want $n"
+	[ "$(plain_dirty $1)" = $n ] ||
+		die "$3: the Bitmap line of $1 counts '$(plain_dirty $1)' dirty chunks, want $n"
+}
+# refuse DEV WHY
+refuse() {
+	if $mdadm --examine-bitmap --export $1 > $out; then
+		die "$2: --export of $1 succeeded: $(cat $out)"
+	fi
+	if [ -s $out ]; then
+		die "$2: --export of $1 printed: $(cat $out)"
+	fi
+}
+# wait_clean DEV...: a new array clears its bitmap some seconds after it
+# starts.  --export refuses a member of a running array, so this reads
+# the plain output.
+wait_clean() {
+	local d i
+	for d; do
+		for i in $(seq 90); do
+			[ "$(plain_dirty $d)" = 0 ] && break
+			sleep 1
+		done
+		[ "$(plain_dirty $d)" = 0 ] ||
+			die "the bitmap of $d is not clean after 90 s"
+	done
+}
+# write_at BYTE: write 4 KiB into $md0 at BYTE, a multiple of 4096
+write_at() {
+	dd if=/dev/urandom of=$md0 bs=4096 count=1 seek=$(($1 / 4096)) \
+		conv=notrunc status=none || die "write to $md0 at $1 failed"
+}
+# bitmap_at DEV: set $off to the byte offset of the bitmap superblock
+# of a 1.x member
+bitmap_at() {
+	local sb bm
+	sb=$($mdadm --examine $1 |
+		sed -n 's/^ *Super Offset : \([0-9]*\) sectors.*/\1/p')
+	bm=$($mdadm --examine $1 |
+		sed -n 's/^ *Internal Bitmap : \(-\?[0-9]*\) sectors.*/\1/p')
+	[ -n "$sb" ] && [ -n "$bm" ] || die "cannot locate the bitmap of $1"
+	off=$(((sb + bm) * 512))
+}
+# damage DEV FIELD BYTES WHY: overwrite the bitmap superblock of DEV at
+# offset FIELD with BYTES (printf escapes), expect a refusal, then put
+# the old bytes back and expect the list in $want again, which also
+# shows that only the intended bytes changed.  Dropping the page cache
+# first keeps a stale cached block from being written back around the
+# new bytes.
+damage() {
+	local n
+	bitmap_at $1
+	n=$(printf "$3" | wc -c)
+	blockdev --flushbufs $1 || die "flushbufs of $1 failed"
+	dd if=$1 of=$saved bs=1 skip=$((off + $2)) count=$n status=none ||
+		die "read of $1 failed"
+	printf "$3" | dd of=$1 bs=1 seek=$((off + $2)) conv=notrunc status=none ||
+		die "write to $1 failed"
+	refuse $1 "$4"
+	dd if=$saved of=$1 bs=1 seek=$((off + $2)) conv=notrunc status=none ||
+		die "restore of $1 failed"
+	expect_list $1 "$want" "$4, restored"
+}
+
+# put_back A B CHUNK_K SIZE_K CHUNKS...: a raid1 of SIZE_K KiB on A and B
+# with a bitmap chunk of CHUNK_K KiB; once both bitmaps are clean, B
+# fails and leaves, 4 KiB is written at the start of each chunk in
+# CHUNKS and into the last 4 KiB of the array, and the array stops.
+# Sets $count to the number of chunks and $last to the last chunk.
+put_back() {
+	local a=$1 b=$2 chunk=$(($3 * 1024)) size k
+	mdadm -CR $md0 -e1.2 -l1 -n2 -z $4 --assume-clean --bitmap=internal \
+		--bitmap-chunk=$3K $a $b || die "create on $a $b failed"
+	shift 4
+	size=$(blockdev --getsize64 $md0)
+	count=$(((size + chunk - 1) / chunk))
+	[ $((size % chunk)) != 0 ] && [ $((count % 8)) != 0 ] ||
+		die "size $size: no partial last chunk or no partial last byte"
+	wait_clean $a $b
+	refuse $a "member of a running array"
+	mdadm $md0 --fail $b || die "fail of $b failed"
+	mdadm $md0 --remove $b || die "remove of $b failed"
+
+	# 1. B left the array clean: exact values, an empty list.
+	expect_list $b "" "clean $b"
+	[ "$(val MD_BITMAP_CHUNK_BYTES)" = $chunk ] ||
+		die "MD_BITMAP_CHUNK_BYTES of $b is $(val MD_BITMAP_CHUNK_BYTES)"
+	[ "$(val MD_BITMAP_SYNC_SECTORS)" = $((size / 512)) ] ||
+		die "MD_BITMAP_SYNC_SECTORS of $b is $(val MD_BITMAP_SYNC_SECTORS)"
+	[ "$(val MD_BITMAP_CHUNK_COUNT)" = $count ] ||
+		die "MD_BITMAP_CHUNK_COUNT of $b is $(val MD_BITMAP_CHUNK_COUNT), want $count"
+	[ "$(val MD_BITMAP_UUID)" = \
+	  "$($mdadm --examine --export $b | sed -n 's/^MD_UUID=//p')" ] ||
+		die "MD_BITMAP_UUID of $b is not its array's UUID"
+	[ "$(val MD_BITMAP_EVENTS)" = \
+	  "$($mdadm --examine-bitmap $b | sed -n 's/^ *Events : //p')" ] ||
+		die "MD_BITMAP_EVENTS of $b differs from its Events line"
+	[ "$(val MD_BITMAP_EVENTS_CLEARED)" = \
+	  "$($mdadm --examine-bitmap $b | sed -n 's/^ *Events Cleared : //p')" ] ||
+		die "MD_BITMAP_EVENTS_CLEARED of $b differs from its Events Cleared line"
+
+	# 2. Writes to A alone.
+	for k; do
+		write_at $((k * chunk))
+	done
+	write_at $((size - 4096))
+	last=$(((size - 4096) / chunk))
+	[ $last = $((count - 1)) ] || die "the last 4 KiB is not in the last chunk"
+	mdadm -S $md0 || die "stop failed"
+}
+
+# 1, 2: 512-byte sectors, 290 chunks of 64 KiB, the last one 4 KiB.
+put_back $dev0 $dev1 64 18500 0 5 6
+want="0 5-6 $last"
+expect_list $dev0 "$want" "writes to $dev0"
+
+# 4. Refusals.  The kernel's state for a valid bitmap is 0.  A damaged
+# magic is refused before the bitmap is read: mdadm's superblock loader
+# then drops the bitmap.
+damage $dev0 0 '\x00' "damaged magic"
+damage $dev0 24 '\x00\x00\x00\x00\x00\x00\x00\x00' "events behind the superblock's"
+damage $dev0 48 '\x02' "bitmap out of date"
+damage $dev0 48 '\x04' "state other than 0"
+damage $dev0 52 '\x01' "chunk size not a power of two"
+damage $dev0 40 '\x00\x00\x00\x00\x00\x00\x00\x00' "sync size of 0"
+
+$mdadm --zero-superblock $dev2 > /dev/null 2>&1
+refuse $dev2 "no superblock"
+
+mdadm -CR $md0 -e1.2 -l1 -n2 --assume-clean --bitmap=none $dev2 $dev3 ||
+	die "create without bitmap failed"
+mdadm -S $md0 || die "stop failed"
+refuse $dev2 "no bitmap"
+
+# With 1.0 the bitmap sits just before the superblock at the end of the
+# device.  Adding 2^40 sectors to the sync size moves the last chunk
+# far past the end.
+mdadm -CR $md0 -e1.0 -l1 -n2 --assume-clean --bitmap=internal $dev2 $dev3 ||
+	die "create with -e1.0 failed"
+mdadm -S $md0 || die "stop failed"
+xport $dev2 || die "--export of the 1.0 member $dev2 failed"
+want=$(dirty_list) || die "no list of dirty chunks for $dev2: $(cat $out)"
+damage $dev2 45 '\x01' "bitmap cut short"
+
+if lockless=$(mdadm -CR $md0 -e1.2 -l1 -n2 --bitmap=lockless $dev2 $dev3 2>&1); then
+	mdadm -S $md0 || die "stop failed"
+	refuse $dev2 "lockless bitmap"
+else
+	case "$lockless" in
+	*"does not support lockless bitmap"*)
+		echo "lockless case skipped: the kernel has no llbitmap"
+		;;
+	*)
+		die "lockless create failed: $lockless"
+		;;
+	esac
+fi
+
+# 3. 4096-byte sectors.  mdadm leaves 64 KiB for the bitmap only on
+# members over 8 GiB, so the files are sparse 9 GiB ones and the array
+# 9000004 KiB: 70313 chunks of 128 KiB, the last one 68 KiB, more bits
+# than the first read holds.
+truncate -s 9G $big0 $big1 || die "truncate failed"
+l=$(losetup -f --show --sector-size 4096 $big0) || die "losetup failed"
+loops=$l
+l=$(losetup -f --show --sector-size 4096 $big1) || die "losetup failed"
+loops="$loops $l"
+set -- $loops
+put_back $1 $2 128 9000004 0 63487 63488
+[ $count -gt $(((8192 - 256) * 8)) ] ||
+	die "$count chunks fit in the first read of the bitmap"
+expect_list $1 "0 63487-63488 $last" "writes to $1, 4096-byte sectors"
+
+exit 0

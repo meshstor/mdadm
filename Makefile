@@ -262,11 +262,16 @@ test-subsys: test-subsys.c subsys.c subsys.h
 test-mdstat: test-mdstat.c mdstat.h subsys.h $(filter-out mdadm.o,$(OBJS))
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ test-mdstat.c $(filter-out mdadm.o,$(OBJS)) $(LDLIBS)
 
+# print_bitmap_chunks() lives in bitmap.c, which needs most of mdadm.
+test-bitmap-chunks: test-bitmap-chunks.c mdadm.h $(filter-out mdadm.o,$(OBJS))
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ test-bitmap-chunks.c $(filter-out mdadm.o,$(OBJS)) $(LDLIBS)
+
 # One-shot check after an upstream rebase: build and run the unit tests
 # and the hardcoded-md lint.
-unit-tests: test-subsys test-mdstat check-no-hardcoded-md-paths
+unit-tests: test-subsys test-mdstat test-bitmap-chunks check-no-hardcoded-md-paths
 	./test-subsys
 	./test-mdstat
+	./test-bitmap-chunks
 
 # Lint: no hardcoded "/proc/mdstat", "/dev/md", or "/sys/block/.../md/"
 # string literals, and no str[n]cmp() against a literal "md" or "md_..."
@@ -375,7 +380,7 @@ clean :
 	mdadm.static *.orig *.porig *.rej *.alt merge_file_* \
 	mdadm.Os mdadm.O2 mdmon.O2 swap_super init.cpio.gz \
 	raid6check raid6check.o mdmon mdadm.8 \
-	test-subsys test-mdstat
+	test-subsys test-mdstat test-bitmap-chunks
 	rm -rf cov-int
 
 dist : clean

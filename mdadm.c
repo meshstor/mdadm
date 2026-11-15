@@ -2008,7 +2008,8 @@ static int misc_list(struct mddev_dev *devlist,
 			rv |= Query(dv->devname);
 			continue;
 		case 'X':
-			rv |= ExamineBitmap(dv->devname, c->brief, ss);
+			rv |= ExamineBitmap(dv->devname, c->brief, c->export,
+					    ss);
 			continue;
 		case ExamineBB:
 			rv |= ExamineBadblocks(dv->devname, c->brief, ss);

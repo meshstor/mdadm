@@ -89,6 +89,8 @@ typedef struct bitmap_info_s {
 	unsigned long long dirty_bits;
 	/* lockless bitmap only, last slot counts unknown states */
 	unsigned long long llbitmap_states[LLBITMAP_NR_STATES + 1];
+	/* strict read only: the bits, chunk k is bit k % 8 of byte k / 8 */
+	unsigned char *bits;
 } bitmap_info_t;
 
 /* count the dirty bits in the first num_bits of byte */
@@ -122,6 +124,42 @@ static int count_dirty_bits(char *buf, int num_bits)
 		num += count_dirty_bits_byte(buf[i], num_bits % 8);
 
 	return num;
+}
+
+static bool chunk_is_dirty(const unsigned char *bits, unsigned long long k)
+{
+	return bits[k / 8] & (1 << (k % 8));
+}
+
+/**
+ * print_bitmap_chunks() - print the dirty chunks of a bitmap.
+ * @f: stream to print to.
+ * @bits: the bitmap, chunk k is bit k % 8 of byte k / 8.
+ * @nbits: number of chunks.
+ *
+ * Prints decimal chunk numbers and ranges "first-last", separated by
+ * single spaces, for example "0 3 7-12 40": the form that md's
+ * bitmap_set_bits sysfs file accepts.  Prints nothing when no chunk
+ * is dirty.
+ */
+void print_bitmap_chunks(FILE *f, const unsigned char *bits,
+			 unsigned long long nbits)
+{
+	const char *sep = "";
+	unsigned long long k, first;
+
+	for (k = 0; k < nbits; k++) {
+		if (!chunk_is_dirty(bits, k))
+			continue;
+		first = k;
+		while (k + 1 < nbits && chunk_is_dirty(bits, k + 1))
+			k++;
+		if (first == k)
+			fprintf(f, "%s%llu", sep, k);
+		else
+			fprintf(f, "%s%llu-%llu", sep, first, k);
+		sep = " ";
+	}
 }
 
 /**
@@ -181,7 +219,60 @@ out:
 	info->total_bits = read_chunks;
 }
 
-static bitmap_info_t *bitmap_fd_read(int fd, int brief)
+/*
+ * bitmap_listable() - can the dirty chunks of @sb be listed exactly?
+ * Only a classic little-endian bitmap of one node, in the state the
+ * kernel writes for a valid bitmap and with plausible sizes, qualifies.
+ * Prints the reason when it does not.
+ */
+static bool bitmap_listable(const bitmap_super_t *sb)
+{
+	if (sb->magic != BITMAP_MAGIC) {
+		pr_err("invalid bitmap magic 0x%x\n", sb->magic);
+		return false;
+	}
+	if (sb->version == BITMAP_MAJOR_LOCKLESS) {
+		pr_err("cannot list the dirty chunks of a lockless bitmap\n");
+		return false;
+	}
+	if (sb->version == BITMAP_MAJOR_CLUSTERED || sb->nodes) {
+		pr_err("cannot list the dirty chunks of a clustered bitmap\n");
+		return false;
+	}
+	if (sb->version != BITMAP_MAJOR_HI) {
+		pr_err("cannot list the dirty chunks of bitmap version %u\n",
+		       sb->version);
+		return false;
+	}
+	if (sb->state & (1 << BITMAP_STALE)) {
+		pr_err("bitmap is out of date, its bits are not valid\n");
+		return false;
+	}
+	if (sb->state) {
+		pr_err("unexpected bitmap state 0x%x\n", sb->state);
+		return false;
+	}
+	if (sb->chunksize < 512 || (sb->chunksize & (sb->chunksize - 1))) {
+		pr_err("invalid bitmap chunk size %u\n", sb->chunksize);
+		return false;
+	}
+	if (sb->sync_size == 0 || sb->sync_size > UINT64_MAX / 512) {
+		pr_err("invalid bitmap sync size %llu\n",
+		       (unsigned long long)sb->sync_size);
+		return false;
+	}
+	return true;
+}
+
+/**
+ * bitmap_fd_read() - read a bitmap superblock and count its bits.
+ * @fd: fd positioned at the bitmap superblock.
+ * @brief: read the superblock only.
+ * @strict: accept only a bitmap that bitmap_listable() accepts, keep
+ *	its bits in info->bits, and fail where a bitmap that ends early
+ *	would only print a warning.  @brief must be 0.
+ */
+static bitmap_info_t *bitmap_fd_read(int fd, int brief, bool strict)
 {
 	/* Note: fd might be open O_DIRECT, so we must be
 	 * careful to align reads properly
@@ -209,6 +300,9 @@ static bitmap_info_t *bitmap_fd_read(int fd, int brief)
 
 	sb_le_to_cpu(&info->sb); /* convert superblock to CPU byte ordering */
 
+	if (strict && !bitmap_listable(&info->sb))
+		goto fail;
+
 	if (brief || info->sb.sync_size == 0 || info->sb.chunksize == 0)
 		goto out;
 
@@ -226,6 +320,15 @@ static bitmap_info_t *bitmap_fd_read(int fd, int brief)
 	 *    data in the file
 	 */
 	total_bits = bitmap_bits(info->sb.sync_size, info->sb.chunksize);
+	if (strict) {
+		/* only a damaged sync size asks for this much */
+		if (total_bits / 8 >= SIZE_MAX / 2) {
+			pr_err("bitmap of %llu chunks is too large\n",
+			       total_bits);
+			goto fail;
+		}
+		info->bits = xcalloc(1, (total_bits + 7) / 8);
+	}
 
 	while(read_bits < total_bits) {
 		unsigned long long remaining = total_bits - read_bits;
@@ -245,11 +348,20 @@ static bitmap_info_t *bitmap_fd_read(int fd, int brief)
 			remaining = (n - skip) * 8;
 
 		dirty_bits += count_dirty_bits(buf+skip, remaining);
+		/* read_bits is a multiple of 8 until the last pass */
+		if (info->bits)
+			memcpy(info->bits + read_bits / 8, buf + skip,
+			       (remaining + 7) / 8);
 
 		read_bits += remaining;
 		n = 0;
 	}
 
+	if (strict && read_bits < total_bits) {
+		pr_err("bitmap ends after %llu of %llu chunks\n",
+		       read_bits, total_bits);
+		goto fail;
+	}
 	if (read_bits < total_bits) { /* file truncated... */
 		pr_err("WARNING: bitmap file is not large enough for array size %llu!\n\n",
 			(unsigned long long)info->sb.sync_size);
@@ -260,6 +372,11 @@ out:
 	info->total_bits = total_bits;
 	info->dirty_bits = dirty_bits;
 	return info;
+fail:
+	free(buf);
+	free(info->bits);
+	free(info);
+	return NULL;
 }
 
 static int
@@ -321,7 +438,79 @@ static __u32 swapl(__u32 l)
 	c[2] = t;
 	return l;
 }
-int ExamineBitmap(char *filename, int brief, struct supertype *st)
+
+/*
+ * export_bitmap() - print the bitmap of a member with a 1.x superblock
+ * as KEY=value lines, ending with the list of dirty chunks.  Prints
+ * nothing on stdout unless the list is complete.
+ */
+static int export_bitmap(char *filename, int fd, struct supertype *st)
+{
+	struct mdinfo mdi;
+	bitmap_info_t *info;
+	bitmap_super_t *sb;
+	int no_bitmap, i;
+
+	if (!st || st->ss != &super1) {
+		pr_err("%s has no 1.x superblock\n", filename);
+		return 1;
+	}
+	/*
+	 * Load the superblock for its events.  That moves the file offset,
+	 * so locate the bitmap again.
+	 */
+	if (st->ss->load_super(st, fd, NULL)) {
+		pr_err("cannot load the superblock of %s\n", filename);
+		return 1;
+	}
+	st->ss->getinfo_super(st, &mdi, NULL);
+	no_bitmap = st->ss->locate_bitmap(st, fd, 0);
+	st->ss->free_super(st);
+	if (no_bitmap) {
+		pr_err("%s doesn't have bitmap\n", filename);
+		return 1;
+	}
+
+	info = bitmap_fd_read(fd, 0, true);
+	if (!info)
+		return 1;
+	sb = &info->sb;
+	/* the kernel treats such a bitmap as out of date */
+	if (sb->events < mdi.events) {
+		pr_err("bitmap events %llu are behind the superblock's %llu\n",
+		       (unsigned long long)sb->events, mdi.events);
+		free(info->bits);
+		free(info);
+		return 1;
+	}
+
+	/* bytes in on-disk order, as MD_UUID of --examine --export */
+	printf("MD_BITMAP_UUID=");
+	for (i = 0; i < 16; i++)
+		printf("%s%02x", i && !(i % 4) ? ":" : "", sb->uuid[i]);
+	printf("\n");
+	printf("MD_BITMAP_EVENTS=%llu\n", (unsigned long long)sb->events);
+	printf("MD_BITMAP_EVENTS_CLEARED=%llu\n",
+	       (unsigned long long)sb->events_cleared);
+	printf("MD_BITMAP_CHUNK_BYTES=%u\n", sb->chunksize);
+	printf("MD_BITMAP_SYNC_SECTORS=%llu\n",
+	       (unsigned long long)sb->sync_size);
+	printf("MD_BITMAP_CHUNK_COUNT=%llu\n", info->total_bits);
+	printf("MD_BITMAP_DIRTY_COUNT=%llu\n", info->dirty_bits);
+	printf("MD_BITMAP_DIRTY_CHUNKS='");
+	print_bitmap_chunks(stdout, info->bits, info->total_bits);
+	printf("'\n");
+
+	free(info->bits);
+	free(info);
+	if (fflush(stdout) != 0 || ferror(stdout)) {
+		pr_err("failed to write the list of dirty chunks\n");
+		return 1;
+	}
+	return 0;
+}
+
+int ExamineBitmap(char *filename, int brief, int export, struct supertype *st)
 {
 	/*
 	 * Read the bitmap file and display its contents
@@ -332,14 +521,29 @@ int ExamineBitmap(char *filename, int brief, struct supertype *st)
 	int rv = 1;
 	char buf[64];
 	int swap;
-	int fd, i;
+	int fd = -1, i;
 	__u32 uuid32[4];
 
-	fd = bitmap_file_open(filename, &st, 0, -1);
+	if (export) {
+		/* md changes the bits of a device that an array holds */
+		fd = open(filename, O_RDONLY | O_DIRECT | O_EXCL);
+		if (fd < 0) {
+			pr_err("cannot open %s exclusively: %s\n", filename,
+			       strerror(errno));
+			return rv;
+		}
+	}
+	fd = bitmap_file_open(filename, &st, 0, fd);
 	if (fd < 0)
 		return rv;
 
-	info = bitmap_fd_read(fd, brief);
+	if (export) {
+		rv = export_bitmap(filename, fd, st);
+		close(fd);
+		return rv;
+	}
+
+	info = bitmap_fd_read(fd, brief, false);
 	if (!info) {
 		close_fd(&fd);
 		free(info);
@@ -444,7 +648,7 @@ int ExamineBitmap(char *filename, int brief, struct supertype *st)
 				printf("   Unable to open bitmap file on node: %i\n", i);
 				continue;
 			}
-			info = bitmap_fd_read(fd, brief);
+			info = bitmap_fd_read(fd, brief, false);
 			if (!info) {
 				printf("   Unable to read bitmap on node: %i\n", i);
 				continue;
@@ -493,7 +697,7 @@ int IsBitmapDirty(char *filename)
 	if (fd < 0)
 		goto out;
 
-	info = bitmap_fd_read(fd, 0);
+	info = bitmap_fd_read(fd, 0, false);
 	if (!info) {
 		close(fd);
 		goto out;
@@ -510,7 +714,7 @@ int IsBitmapDirty(char *filename)
 		if (fd < 0)
 			goto out;
 
-		info = bitmap_fd_read(fd, 0);
+		info = bitmap_fd_read(fd, 0, false);
 		if (!info) {
 			close(fd);
 			goto out;
