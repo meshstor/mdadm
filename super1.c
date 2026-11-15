@@ -2605,8 +2605,10 @@ static int locate_bitmap1(struct supertype *st, int fd, int node_num)
 		bm_sectors_per_node = calc_bitmap_size(bms, 4096) >> 9;
 		offset += bm_sectors_per_node * node_num;
 	}
-	if (mustfree)
+	if (mustfree) {
 		free(sb);
+		st->sb = NULL;
+	}
 	if (lseek(fd, offset<<9, 0) < 0) {
 		pr_err("lseek fails\n");
 		ret = -1;
