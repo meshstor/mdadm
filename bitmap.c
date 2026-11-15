@@ -510,7 +510,8 @@ static int export_bitmap(char *filename, int fd, struct supertype *st)
 	return 0;
 }
 
-int ExamineBitmap(char *filename, int brief, int export, struct supertype *st)
+int ExamineBitmap(char *filename, int brief, int export, int force,
+		  struct supertype *st)
 {
 	/*
 	 * Read the bitmap file and display its contents
@@ -524,8 +525,12 @@ int ExamineBitmap(char *filename, int brief, int export, struct supertype *st)
 	int fd = -1, i;
 	__u32 uuid32[4];
 
-	if (export) {
-		/* md changes the bits of a device that an array holds */
+	if (export && !force) {
+		/*
+		 * md changes the bits of a device that an array holds.
+		 * --force reads such a device anyway, to check what a write
+		 * to the array's bitmap_set_bits set.
+		 */
 		fd = open(filename, O_RDONLY | O_DIRECT | O_EXCL);
 		if (fd < 0) {
 			pr_err("cannot open %s exclusively: %s\n", filename,

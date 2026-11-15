@@ -19,6 +19,9 @@
 #      power of two, a sync size of 0, a bitmap that the end of the
 #      device cuts short, a lockless bitmap (where the kernel has
 #      llbitmap)
+#   5. read-back: with --force, --export reads a member of a running
+#      degraded array; what a write to bitmap_set_bits set is there when
+#      the write returns, and still there after the array stops
 #
 # Both chunk counts leave a partial last byte of bits, which the kernel
 # fills with ones past the last chunk.
@@ -235,6 +238,21 @@ else
 		;;
 	esac
 fi
+
+# 5. Read-back.
+mdadm -CR $md0 -e1.2 -l1 -n2 --assume-clean --bitmap=internal \
+	--bitmap-chunk=64K $dev2 $dev3 || die "create for the read-back failed"
+wait_clean $dev2 $dev3
+mdadm $md0 --fail $dev3 || die "fail of $dev3 failed"
+mdadm $md0 --remove $dev3 || die "remove of $dev3 failed"
+echo "3 7-9" > /sys/block/$(basename $md0)/md/bitmap_set_bits ||
+	die "write to bitmap_set_bits failed"
+$mdadm --examine-bitmap --export --force $dev2 > $out ||
+	die "read-back: --export --force failed on $dev2"
+got=$(dirty_list) || die "read-back: no list of dirty chunks: $(cat $out)"
+[ "$got" = "3 7-9" ] || die "read-back: $dev2 lists '$got', want '3 7-9'"
+mdadm -S $md0 || die "stop failed"
+expect_list $dev2 "3 7-9" "read-back, array stopped"
 
 # 3. 4096-byte sectors.  mdadm leaves 64 KiB for the bitmap only on
 # members over 8 GiB, so the files are sparse 9 GiB ones and the array

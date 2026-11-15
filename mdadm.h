@@ -1507,7 +1507,7 @@ extern int CreateBitmap(char *filename, int force, char uuid[16],
 			unsigned long write_behind,
 			unsigned long long array_size,
 			int major);
-extern int ExamineBitmap(char *filename, int brief, int export,
+extern int ExamineBitmap(char *filename, int brief, int export, int force,
 			 struct supertype *st);
 extern void print_bitmap_chunks(FILE *f, const unsigned char *bits,
 				unsigned long long nbits);

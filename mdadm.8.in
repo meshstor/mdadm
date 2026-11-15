@@ -1660,6 +1660,16 @@ superblock's (the kernel would then treat every chunk as dirty), when
 it is damaged, or when it cannot be read to its last chunk.
 The device is opened exclusively, so one that an array holds is
 refused: the kernel changes the bits of a member of a running array.
+With
+.B \-\-force
+it is opened without that, so a member of a running array can be read.
+Use that only to check, after a write to the array's
+.B bitmap_set_bits
+and before a member is re-added, that every chunk written is set: the
+kernel has written them to the members when the write returns, and
+keeps them set while the array is degraded.  The kernel may change the
+other bits while they are read, so never use such a list for a member
+that comes back.
 The lines name no device, so give one device per call.
 
 With
