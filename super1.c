@@ -1078,7 +1078,8 @@ static struct mdinfo *container_content1(struct supertype *st, char *subarray)
  * Among devices with the highest event count the kernel takes the array's
  * state from the one added last, and from it the role of a device that is
  * one event behind: an older list of device roles would bring back, in
- * sync, a device that failed since.
+ * sync, a device that failed since.  An older resync offset would call
+ * clean an array that stopped unclean, and skip its resync.
  * The forced device keeps its own role.  Return 1 if the superblock
  * changed.
  */
@@ -1094,6 +1095,10 @@ int super1_force_array_state(struct supertype *st, struct supertype *recent)
 
 	if (max > MAX_DEVS || rmax > MAX_DEVS)
 		return 0;
+	if (sb->resync_offset != rsb->resync_offset) {
+		sb->resync_offset = rsb->resync_offset;
+		rv = 1;
+	}
 	if (max < rmax) {
 		max = rmax;
 		sb->max_dev = rsb->max_dev;

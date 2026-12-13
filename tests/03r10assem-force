@@ -21,16 +21,22 @@
 # The forced device keeps its own role, which the most recent device may
 # show failed: $dev3 comes back beside $dev1 where $dev2 is away.
 #
+# The same holds for the resync offset: a forced device that still read
+# clean would make the kernel skip the resync after an unclean stop.
+# $dev2 is put back as it was while the array was active, which is what
+# an unclean stop leaves, and $dev1 as it was at the clean stop before.
+#
 # The harness sources this script inside an 'if' condition, where bash
 # ignores errexit, so every command that must succeed carries '|| die'.
 
 saved=$targetdir/r10assem-force.saved
+active=$targetdir/r10assem-force.active
 sys=/sys/block/${md0##*/}/md
 
 # Runs from the EXIT trap, where the harness's errexit applies again.
 cleanup() {
 	$mdadm -S $md0 > /dev/null 2>&1 || true
-	rm -f $saved || true
+	rm -f $saved $active || true
 }
 trap cleanup EXIT
 
@@ -39,6 +45,9 @@ events() {
 }
 roles() {
 	$mdadm -E $1 | sed -n 's/^ *Array State : \([^ ]*\).*/\1/p'
+}
+state() {
+	$mdadm -E $1 | sed -n 's/^ *State : //p'
 }
 # force_readonly DEVICE...: an --assemble --force that must raise the
 # first device, leaving the superblocks as mdadm wrote them.
@@ -84,3 +93,30 @@ force_readonly $dev1 $dev2
 force_readonly $dev3 $dev1
 [ "$(roles $dev3)" = .AAA ] ||
 	die "$dev3 shows $(roles $dev3) after --force, not .AAA"
+
+$mdadm -CR $md0 -l10 --layout=n2 -n4 --assume-clean \
+	$dev0 $dev1 $dev2 $dev3 || die "create failed"
+$mdadm -S $md0 || die "cannot stop $md0"
+dd if=$dev1 of=$saved bs=1M status=none || die "cannot save $dev1"
+
+$mdadm -A $md0 $dev0 $dev1 $dev2 $dev3 || die "assemble failed"
+$mdadm $md0 --fail $dev0 || die "cannot fail $dev0"
+# Keep the array active after the write, and drop the cached blocks of
+# $dev2 before reading it: md does not write a superblock through them.
+echo 60 > $sys/safe_mode_delay || die "cannot set safe_mode_delay"
+dd if=/dev/zero of=$md0 bs=4k count=1 conv=fsync status=none ||
+	die "cannot write to $md0"
+blockdev --flushbufs $dev2 || die "cannot drop the cached blocks of $dev2"
+dd if=$dev2 of=$active bs=1M status=none || die "cannot save $dev2"
+$mdadm -S $md0 || die "cannot stop $md0"
+dd if=$active of=$dev2 bs=1M status=none || die "cannot put $dev2 back"
+dd if=$saved of=$dev1 bs=1M status=none || die "cannot put $dev1 back"
+
+[ "$(state $dev1)" = clean ] || die "$dev1 reads $(state $dev1), not clean"
+[ "$(state $dev2)" = active ] || die "$dev2 reads $(state $dev2), not active"
+[ $(($(events $dev2) - $(events $dev1))) -ge 2 ] ||
+	die "$dev1 is not two events behind $dev2"
+
+force_readonly $dev1 $dev2
+[ "$(state $dev1)" = active ] ||
+	die "$dev1 reads $(state $dev1) after --force, $dev2 reads active"
