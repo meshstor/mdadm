@@ -1072,6 +1072,49 @@ static struct mdinfo *container_content1(struct supertype *st, char *subarray)
 	return info;
 }
 
+/*
+ * A device that --assemble --force brings up to the event count of the
+ * most recent device must also say what that one says about the array.
+ * Among devices with the highest event count the kernel takes the array's
+ * state from the one added last, and from it the role of a device that is
+ * one event behind: an older list of device roles would bring back, in
+ * sync, a device that failed since.
+ * The forced device keeps its own role.  Return 1 if the superblock
+ * changed.
+ */
+int super1_force_array_state(struct supertype *st, struct supertype *recent)
+{
+	struct mdp_superblock_1 *sb = st->sb;
+	struct mdp_superblock_1 *rsb = recent->sb;
+	unsigned int d = __le32_to_cpu(sb->dev_number);
+	unsigned int max = __le32_to_cpu(sb->max_dev);
+	unsigned int rmax = __le32_to_cpu(rsb->max_dev);
+	unsigned int i;
+	int rv = 0;
+
+	if (max > MAX_DEVS || rmax > MAX_DEVS)
+		return 0;
+	if (max < rmax) {
+		max = rmax;
+		sb->max_dev = rsb->max_dev;
+		rv = 1;
+	}
+	for (i = 0; i < max; i++) {
+		/* a device past the end of the list is not in the array */
+		__u16 role = __cpu_to_le16(MD_DISK_ROLE_SPARE);
+
+		if (i < rmax)
+			role = rsb->dev_roles[i];
+		if (i == d || sb->dev_roles[i] == role)
+			continue;
+		sb->dev_roles[i] = role;
+		rv = 1;
+	}
+	if (rv)
+		sb->sb_csum = calc_sb_1_csum(sb);
+	return rv;
+}
+
 static int update_super1(struct supertype *st, struct mdinfo *info,
 			 enum update_opt update, char *devname, int verbose,
 			 int uuid_set, char *homehost)

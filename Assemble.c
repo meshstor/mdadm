@@ -968,6 +968,13 @@ static int force_array(struct mdinfo *content,
 		tst->ss->update_super(tst, content, UOPT_SPEC_FORCE_ONE,
 				      devices[chosen_drive].devname, c->verbose,
 				      0, NULL);
+		if (tst->ss == &super1 &&
+		    super1_force_array_state(tst, st) && c->verbose >= 0)
+			pr_err("copying the array state of %s(%d) to %s(%d)\n",
+			       devices[most_recent].devname,
+			       devices[most_recent].i.disk.raid_disk,
+			       devices[chosen_drive].devname,
+			       devices[chosen_drive].i.disk.raid_disk);
 
 		if (tst->ss->store_super(tst, fd)) {
 			close(fd);

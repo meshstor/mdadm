@@ -1698,6 +1698,7 @@ extern int child_monitor(int afd, struct mdinfo *sra, struct reshape *reshape,
 void abort_reshape(struct mdinfo *sra);
 
 void *super1_make_v0(struct supertype *st, struct mdinfo *info, mdp_super_t *sb0);
+int super1_force_array_state(struct supertype *st, struct supertype *recent);
 
 extern char *stat2kname(struct stat *st);
 extern char *fd2kname(int fd);

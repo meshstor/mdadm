@@ -1,0 +1,86 @@
+# Test: a device that --assemble --force brings up to date takes the
+# array state of the most recent device.
+#
+# md does not fail the last working device of a raid10 mirror pair: when
+# writes to it fail, the array is broken and md goes on updating the
+# superblocks it still reaches.  That device ends two or more events
+# behind, and --assemble needs --force, which raises its event count to
+# that of the most recent device.  Among devices with the highest event
+# count the kernel takes the array's state from the one added last, which
+# is the one in the lowest slot, and from it the role of a device that is
+# one event behind.  A forced device that kept its older list of device
+# roles would bring back, in sync, a device that failed since.
+#
+# md rewrites every superblock once the array runs read-write, so the
+# forced superblock is read after an --assemble --force --readonly: md
+# writes no superblock while the array is read-only, or when it stops.
+#
+# $dev1 is put back as it was before $dev0 and $dev3 failed, as if md had
+# not reached it since.  $dev2, the most recent device, shows both failed.
+#
+# The forced device keeps its own role, which the most recent device may
+# show failed: $dev3 comes back beside $dev1 where $dev2 is away.
+#
+# The harness sources this script inside an 'if' condition, where bash
+# ignores errexit, so every command that must succeed carries '|| die'.
+
+saved=$targetdir/r10assem-force.saved
+sys=/sys/block/${md0##*/}/md
+
+# Runs from the EXIT trap, where the harness's errexit applies again.
+cleanup() {
+	$mdadm -S $md0 > /dev/null 2>&1 || true
+	rm -f $saved || true
+}
+trap cleanup EXIT
+
+events() {
+	$mdadm -E $1 | sed -n 's/^ *Events : //p'
+}
+roles() {
+	$mdadm -E $1 | sed -n 's/^ *Array State : \([^ ]*\).*/\1/p'
+}
+# force_readonly DEVICE...: an --assemble --force that must raise the
+# first device, leaving the superblocks as mdadm wrote them.
+force_readonly() {
+	local out
+
+	out=$($mdadm -A --run --force --readonly $md0 "$@" 2>&1) ||
+		die "--assemble --force failed: $out"
+	case "$out" in
+	*"forcing event count in $1"*)
+		;;
+	*)
+		die "--force did not raise $1: $out"
+		;;
+	esac
+	[ "$(cat $sys/array_state)" = readonly ] ||
+		die "the array is not read-only: md may have written"
+	$mdadm -S $md0 || die "cannot stop $md0"
+}
+
+$mdadm -CR $md0 -l10 --layout=n2 -n4 --assume-clean \
+	$dev0 $dev1 $dev2 $dev3 || die "create failed"
+$mdadm -S $md0 || die "cannot stop $md0"
+dd if=$dev1 of=$saved bs=1M status=none || die "cannot save $dev1"
+
+$mdadm -A $md0 $dev0 $dev1 $dev2 $dev3 || die "assemble failed"
+$mdadm $md0 --fail $dev0 || die "cannot fail $dev0"
+$mdadm $md0 --fail $dev3 || die "cannot fail $dev3"
+$mdadm -S $md0 || die "cannot stop $md0"
+dd if=$saved of=$dev1 bs=1M status=none || die "cannot put $dev1 back"
+
+[ "$(roles $dev1)" = AAAA ] || die "$dev1 shows $(roles $dev1), not AAAA"
+[ "$(roles $dev2)" = .AA. ] || die "$dev2 shows $(roles $dev2), not .AA."
+[ $(($(events $dev2) - $(events $dev1))) -ge 2 ] ||
+	die "$dev1 is not two events behind $dev2"
+
+force_readonly $dev1 $dev2
+[ "$(events $dev1)" = "$(events $dev2)" ] ||
+	die "$dev1 is at $(events $dev1) events, $dev2 at $(events $dev2)"
+[ "$(roles $dev1)" = .AA. ] ||
+	die "$dev1 shows $(roles $dev1) after --force, $dev2 shows .AA."
+
+force_readonly $dev3 $dev1
+[ "$(roles $dev3)" = .AAA ] ||
+	die "$dev3 shows $(roles $dev3) after --force, not .AAA"
